@@ -100,6 +100,53 @@ fi
 # Store the absolute path of the directory where the script is located
 script_dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
+default_wg_ipv4_subnet="10.7.0.0/24"
+
+set_wg_ipv4_vars () {
+	wg_ipv4_subnet="${1:-$default_wg_ipv4_subnet}"
+	wg_ipv4_prefix_len="${wg_ipv4_subnet#*/}"
+	wg_ipv4_network="${wg_ipv4_subnet%/*}"
+	wg_ipv4_prefix="${wg_ipv4_network%.*}"
+	wg_server_ipv4="${wg_ipv4_prefix}.1"
+}
+
+valid_wg_ipv4_subnet () {
+	local subnet network prefix o1 o2 o3 o4 octet
+
+	subnet="$1"
+
+	# This installer currently supports /24 only, because the original
+	# client allocation logic uses the last IPv4 octet.
+	[[ "$subnet" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/24$ ]] || return 1
+
+	network="${subnet%/*}"
+	prefix="${subnet#*/}"
+
+	[[ "$prefix" == "24" ]] || return 1
+
+	IFS=. read -r o1 o2 o3 o4 <<< "$network"
+
+	for octet in "$o1" "$o2" "$o3" "$o4"; do
+		[[ "$octet" =~ ^[0-9]+$ ]] || return 1
+		(( 10#$octet >= 0 && 10#$octet <= 255 )) || return 1
+	done
+
+	# Require a real /24 network address, e.g. 10.77.0.0/24,
+	# not 10.77.0.1/24.
+	(( 10#$o4 == 0 )) || return 1
+
+	return 0
+}
+
+load_wg_ipv4_vars () {
+	wg_ipv4_subnet=$(grep '^# IPV4_SUBNET ' /etc/wireguard/wg0.conf 2>/dev/null | cut -d " " -f 3)
+
+	# Backward compatibility with original Nyr installations.
+	[[ -z "$wg_ipv4_subnet" ]] && wg_ipv4_subnet="$default_wg_ipv4_subnet"
+
+	set_wg_ipv4_vars "$wg_ipv4_subnet"
+}
+
 new_client_dns () {
 	echo "Select a DNS server for the client:"
 	echo "   1) Default system resolvers"
@@ -175,13 +222,16 @@ new_client_dns () {
 new_client_setup () {
 	# Given a list of the assigned internal IPv4 addresses, obtain the lowest still
 	# available octet. Important to start looking at 2, because 1 is our gateway.
+	load_wg_ipv4_vars
+	wg_ipv4_prefix_regex=$(sed 's/\./\\./g' <<< "$wg_ipv4_prefix")
+
 	octet=2
-	while grep AllowedIPs /etc/wireguard/wg0.conf | cut -d "." -f 4 | cut -d "/" -f 1 | grep -q "^$octet$"; do
+	while grep '^AllowedIPs' /etc/wireguard/wg0.conf | grep -oE "$wg_ipv4_prefix_regex\.[0-9]+/32" | cut -d "." -f 4 | cut -d "/" -f 1 | grep -q "^$octet$"; do
 		(( octet++ ))
 	done
 	# Don't break the WireGuard configuration in case the address space is full
 	if [[ "$octet" -eq 255 ]]; then
-		echo "253 clients are already configured. The WireGuard internal subnet is full!"
+		echo "253 clients are already configured. The WireGuard internal IPv4 subnet is full!"
 		exit
 	fi
 	key=$(wg genkey)
@@ -192,13 +242,13 @@ new_client_setup () {
 [Peer]
 PublicKey = $(wg pubkey <<< $key)
 PresharedKey = $psk
-AllowedIPs = 10.7.0.$octet/32$(grep -q 'fddd:2c4:2c4:2c4::1' /etc/wireguard/wg0.conf && echo ", fddd:2c4:2c4:2c4::$octet/128")
+AllowedIPs = $wg_ipv4_prefix.$octet/32$(grep -q 'fddd:2c4:2c4:2c4::1' /etc/wireguard/wg0.conf && echo ", fddd:2c4:2c4:2c4::$octet/128")
 # END_PEER $client
 EOF
 	# Create client configuration
 	cat << EOF > "$script_dir"/"$client".conf
 [Interface]
-Address = 10.7.0.$octet/24$(grep -q 'fddd:2c4:2c4:2c4::1' /etc/wireguard/wg0.conf && echo ", fddd:2c4:2c4:2c4::$octet/64")
+Address = $wg_ipv4_prefix.$octet/$wg_ipv4_prefix_len$(grep -q 'fddd:2c4:2c4:2c4::1' /etc/wireguard/wg0.conf && echo ", fddd:2c4:2c4:2c4::$octet/64")
 DNS = $dns
 PrivateKey = $key
 
@@ -277,6 +327,16 @@ if [[ ! -e /etc/wireguard/wg0.conf ]]; then
 		read -p "Port [51820]: " port
 	done
 	[[ -z "$port" ]] && port="51820"
+	echo
+	echo "What IPv4 subnet should WireGuard use?"
+	read -p "VPN IPv4 subnet [$default_wg_ipv4_subnet]: " wg_ipv4_subnet
+	until [[ -z "$wg_ipv4_subnet" || valid_wg_ipv4_subnet "$wg_ipv4_subnet" ]]; do
+		echo "$wg_ipv4_subnet: invalid subnet."
+		echo "Use a /24 network address, for example: 10.77.0.0/24"
+		read -p "VPN IPv4 subnet [$default_wg_ipv4_subnet]: " wg_ipv4_subnet
+	done
+	[[ -z "$wg_ipv4_subnet" ]] && wg_ipv4_subnet="$default_wg_ipv4_subnet"
+	set_wg_ipv4_vars "$wg_ipv4_subnet"
 	echo
 	echo "Enter a name for the first client:"
 	read -p "Name [client]: " unsanitized_client
@@ -381,9 +441,10 @@ Environment=WG_SUDO=1" > /etc/systemd/system/wg-quick@wg0.service.d/boringtun.co
 # Do not alter the commented lines
 # They are used by wireguard-install
 # ENDPOINT $([[ -n "$public_ip" ]] && echo "$public_ip" || echo "$ip")
+# IPV4_SUBNET $wg_ipv4_subnet
 
 [Interface]
-Address = 10.7.0.1/24$([[ -n "$ip6" ]] && echo ", fddd:2c4:2c4:2c4::1/64")
+Address = $wg_server_ipv4/$wg_ipv4_prefix_len$([[ -n "$ip6" ]] && echo ", fddd:2c4:2c4:2c4::1/64")
 PrivateKey = $(wg genkey)
 ListenPort = $port
 
@@ -403,12 +464,12 @@ EOF
 		# Using both permanent and not permanent rules to avoid a firewalld
 		# reload.
 		firewall-cmd --add-port="$port"/udp
-		firewall-cmd --zone=trusted --add-source=10.7.0.0/24
+		firewall-cmd --zone=trusted --add-source="$wg_ipv4_subnet"
 		firewall-cmd --permanent --add-port="$port"/udp
-		firewall-cmd --permanent --zone=trusted --add-source=10.7.0.0/24
+		firewall-cmd --permanent --zone=trusted --add-source="$wg_ipv4_subnet"
 		# Set NAT for the VPN subnet
-		firewall-cmd --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.7.0.0/24 ! -d 10.7.0.0/24 -j SNAT --to "$ip"
-		firewall-cmd --permanent --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.7.0.0/24 ! -d 10.7.0.0/24 -j SNAT --to "$ip"
+		firewall-cmd --direct --add-rule ipv4 nat POSTROUTING 0 -s "$wg_ipv4_subnet" ! -d "$wg_ipv4_subnet" -j SNAT --to "$ip"
+		firewall-cmd --permanent --direct --add-rule ipv4 nat POSTROUTING 0 -s "$wg_ipv4_subnet" ! -d "$wg_ipv4_subnet" -j SNAT --to "$ip"
 		if [[ -n "$ip6" ]]; then
 			firewall-cmd --zone=trusted --add-source=fddd:2c4:2c4:2c4::/64
 			firewall-cmd --permanent --zone=trusted --add-source=fddd:2c4:2c4:2c4::/64
@@ -430,13 +491,13 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 Type=oneshot
-ExecStart=$iptables_path -w 5 -t nat -A POSTROUTING -s 10.7.0.0/24 ! -d 10.7.0.0/24 -j SNAT --to $ip
+ExecStart=$iptables_path -w 5 -t nat -A POSTROUTING -s $wg_ipv4_subnet ! -d $wg_ipv4_subnet -j SNAT --to $ip
 ExecStart=$iptables_path -w 5 -I INPUT -p udp --dport $port -j ACCEPT
-ExecStart=$iptables_path -w 5 -I FORWARD -s 10.7.0.0/24 -j ACCEPT
+ExecStart=$iptables_path -w 5 -I FORWARD -s $wg_ipv4_subnet -j ACCEPT
 ExecStart=$iptables_path -w 5 -I FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
-ExecStop=$iptables_path -w 5 -t nat -D POSTROUTING -s 10.7.0.0/24 ! -d 10.7.0.0/24 -j SNAT --to $ip
+ExecStop=$iptables_path -w 5 -t nat -D POSTROUTING -s $wg_ipv4_subnet ! -d $wg_ipv4_subnet -j SNAT --to $ip
 ExecStop=$iptables_path -w 5 -D INPUT -p udp --dport $port -j ACCEPT
-ExecStop=$iptables_path -w 5 -D FORWARD -s 10.7.0.0/24 -j ACCEPT
+ExecStop=$iptables_path -w 5 -D FORWARD -s $wg_ipv4_subnet -j ACCEPT
 ExecStop=$iptables_path -w 5 -D FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT" > /etc/systemd/system/wg-iptables.service
 		if [[ -n "$ip6" ]]; then
 			echo "ExecStart=$ip6tables_path -w 5 -t nat -A POSTROUTING -s fddd:2c4:2c4:2c4::/64 ! -d fddd:2c4:2c4:2c4::/64 -j SNAT --to $ip6
@@ -582,15 +643,16 @@ else
 			done
 			if [[ "$remove" =~ ^[yY]$ ]]; then
 				port=$(grep '^ListenPort' /etc/wireguard/wg0.conf | cut -d " " -f 3)
+				load_wg_ipv4_vars
 				if systemctl is-active --quiet firewalld.service; then
-					ip=$(firewall-cmd --direct --get-rules ipv4 nat POSTROUTING | grep '\-s 10.7.0.0/24 '"'"'!'"'"' -d 10.7.0.0/24' | grep -oE '[^ ]+$')
+					ip=$(firewall-cmd --direct --get-rules ipv4 nat POSTROUTING | grep -F -- "-s $wg_ipv4_subnet ! -d $wg_ipv4_subnet" | grep -oE '[^ ]+$')
 					# Using both permanent and not permanent rules to avoid a firewalld reload.
 					firewall-cmd --remove-port="$port"/udp
-					firewall-cmd --zone=trusted --remove-source=10.7.0.0/24
+					firewall-cmd --zone=trusted --remove-source="$wg_ipv4_subnet"
 					firewall-cmd --permanent --remove-port="$port"/udp
-					firewall-cmd --permanent --zone=trusted --remove-source=10.7.0.0/24
-					firewall-cmd --direct --remove-rule ipv4 nat POSTROUTING 0 -s 10.7.0.0/24 ! -d 10.7.0.0/24 -j SNAT --to "$ip"
-					firewall-cmd --permanent --direct --remove-rule ipv4 nat POSTROUTING 0 -s 10.7.0.0/24 ! -d 10.7.0.0/24 -j SNAT --to "$ip"
+					firewall-cmd --permanent --zone=trusted --remove-source="$wg_ipv4_subnet"
+					firewall-cmd --direct --remove-rule ipv4 nat POSTROUTING 0 -s "$wg_ipv4_subnet" ! -d "$wg_ipv4_subnet" -j SNAT --to "$ip"
+					firewall-cmd --permanent --direct --remove-rule ipv4 nat POSTROUTING 0 -s "$wg_ipv4_subnet" ! -d "$wg_ipv4_subnet" -j SNAT --to "$ip"
 					if grep -qs 'fddd:2c4:2c4:2c4::1/64' /etc/wireguard/wg0.conf; then
 						ip6=$(firewall-cmd --direct --get-rules ipv6 nat POSTROUTING | grep '\-s fddd:2c4:2c4:2c4::/64 '"'"'!'"'"' -d fddd:2c4:2c4:2c4::/64' | grep -oE '[^ ]+$')
 						firewall-cmd --zone=trusted --remove-source=fddd:2c4:2c4:2c4::/64
